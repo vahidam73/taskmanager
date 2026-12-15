@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta
+from unicodedata import category
 
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select
 
 from app.models import (
-    Audit, Center, Comment, Feedback, Outbox, Project, RoleAssignment,
+    Attachment, Audit, Center, Comment, Feedback, Outbox, Project, RoleAssignment,
     RolePermission, SystemState, Task, User, now,
 )
 
@@ -15,6 +16,7 @@ ROLE_PERMISSIONS = {
     "REPORTER": {"submit"},
 }
 PRIVILEGED = {"OWNER", "TECH_LEAD", "DEPUTY"}
+AWAITING_NAME = "AWAITING_NAME"
 DELEGABLE = {"archive", "projects"}
 CATEGORIES = {
     "BUG": "گزارش خطا", "FEATURE": "درخواست قابلیت جدید",
@@ -28,8 +30,8 @@ STATUSES = {
     "APPROVED": "تأیید شده", "REJECTED": "رد شده", "CONVERTED_TO_TASK": "تبدیل به وظیفه",
     "DUPLICATE": "تکراری", "RESOLVED": "حل شده", "ARCHIVED": "بایگانی شده",
     "OPEN": "باز", "ASSIGNED": "واگذار شده", "IN_PROGRESS": "در حال انجام",
-    "BLOCKED": "دارای مانع", "TESTING": "آمادهٔ آزمون", "CHANGES_REQUESTED": "نیازمند اصلاح",
-    "DONE": "تکمیل شده",
+    "BLOCKED": "دارای مانع", "TESTING": "آمادهٔ تست", "CHANGES_REQUESTED": "نیازمند اصلاح",
+    "READY_FOR_APPROVAL": "آمادهٔ تأیید نهایی", "DONE": "تکمیل شده",
 }
 FEEDBACK_TRANSITIONS = {
     "NEW": {"UNDER_REVIEW", "NEEDS_INFORMATION", "APPROVED", "REJECTED", "DUPLICATE"},
@@ -42,7 +44,7 @@ DEVELOPER_TRANSITIONS = {
     "ASSIGNED": {"IN_PROGRESS"}, "IN_PROGRESS": {"BLOCKED", "TESTING"},
     "BLOCKED": {"IN_PROGRESS", "TESTING"}, "CHANGES_REQUESTED": {"IN_PROGRESS", "BLOCKED", "TESTING"},
 }
-REVIEW_TRANSITIONS = {"TESTING": {"DONE", "CHANGES_REQUESTED"}}
+TEST_HANDOFF = {"TESTING", "READY_FOR_APPROVAL"}
 
 
 class RuleError(ValueError):
@@ -75,6 +77,36 @@ def send(db, chat_id, message, rows=None):
 
 def notify(db, user_id, message):
     send(db, db.get(User, user_id).bale_id, message)
+
+
+def attachment_scope(item):
+    if isinstance(item, Feedback):
+        return Attachment.feedback_id == item.id
+    own_files = Attachment.task_id == item.id
+    if item.feedback_id is None:
+        return own_files
+    return or_(own_files, Attachment.feedback_id == item.feedback_id)
+
+
+def item_message(db, item, message):
+    comment_item = Comment.task_id if isinstance(item, Task) else Comment.feedback_id
+    has_attachment = db.scalar(select(select(Attachment.key).where(attachment_scope(item)).exists()))
+    has_note = db.scalar(select(select(Comment.id).where(
+        comment_item == item.id, Comment.internal.is_(True)
+    ).exists()))
+    project = db.get(Project, item.project_id) if item.project_id is not None else None
+    heading = [message]
+    if isinstance(item, Feedback):
+        heading.append(f"ثبت‌کننده: {db.get(User, item.reporter_id).name}")
+    return "\n".join((
+        *heading, f"پروژه: {project.name if project else 'تعیین نشده'}",
+        f"پیوست: {'دارد' if has_attachment else 'ندارد'}",
+        f"نظر فنی: {'دارد' if has_note else 'ندارد'}",
+    ))
+
+
+def notify_item(db, user_id, item, message, rows=None):
+    send(db, db.get(User, user_id).bale_id, item_message(db, item, message), rows)
 
 
 class DelegationService:
@@ -136,6 +168,25 @@ class Service:
         user = self.db.get(User, user_id)
         require(user is not None, "کاربر یافت نشد.")
         return user
+
+    def request_membership(self, text):
+        require(self.actor.status == AWAITING_NAME)
+        parts = text.split()
+        name = " ".join(parts)
+        require(len(parts) >= 2 and len(name) <= 120 and all(
+            any(char.isalpha() for char in part) and all(
+                char.isalpha() or char in "-'’\u200c" or category(char).startswith("M") for char in part
+            ) for part in parts
+        ), "نام و نام خانوادگی را با حروف وارد کنید. نمونه: محمد احمدی")
+        self.actor.name = name
+        self.actor.status = "PENDING"
+        audit(self.db, self.actor, "identity_registered")
+        operators = self.db.scalars(select(User.bale_id).join(RoleAssignment).where(
+            User.status == "ACTIVE", RoleAssignment.role.in_(PRIVILEGED)
+        ).distinct())
+        for operator in operators:
+            send(self.db, operator, f"درخواست عضویت جدید از {name}.",
+                 [[("بررسی درخواست", f"user:{self.actor.id}")]])
 
     def manage_user(self, user_id, action, role=None):
         self.check("operate")
@@ -231,7 +282,7 @@ class Service:
         require(self.user(reporter_id).status == "ACTIVE")
         item = Feedback(reporter_id=reporter_id, project_id=data["project_id"], center_id=center_id,
                         category=data["category"], title=clean(data["title"], 150),
-                        description=clean(data["description"], 2000), source=source)
+                        description=clean(data["description"], 2000) if data.get("description") else "", source=source)
         self.db.add(item)
         self.db.flush()
         audit(self.db, self.actor, "feedback_created", feedback_id=item.id, source=source)
@@ -259,7 +310,8 @@ class Service:
         if status == "RESOLVED":
             item.resolved_at = now()
         audit(self.db, self.actor, "feedback_status", feedback_id=item.id, before=before, after=status)
-        notify(self.db, item.reporter_id, f"وضعیت {item.ticket_number} به «{STATUSES[status]}» تغییر کرد.")
+        notify_item(self.db, item.reporter_id, item,
+                    f"وضعیت {item.ticket_number} به «{STATUSES[status]}» تغییر کرد.")
 
     def edit_feedback(self, feedback_id, title, description):
         self.check("owner")
@@ -326,7 +378,8 @@ class Service:
         task = self.db.get(Task, task_id)
         require(task is not None, "وظیفه یافت نشد.")
         require("operate" in self.permissions or
-                ("develop" in self.permissions and task.assignee_id == self.actor.id))
+                ("develop" in self.permissions and task.assignee_id == self.actor.id) or
+                (self.actor.status == "ACTIVE" and task.tester_id == self.actor.id))
         return task
 
     def backlog(self, kind, category):
@@ -336,8 +389,7 @@ class Service:
             model, pending, closed = Task, {"OPEN", "ASSIGNED"}, {"DONE"}
             query = select(Task)
             if "operate" not in self.permissions:
-                self.check("develop")
-                query = query.where(Task.assignee_id == self.actor.id)
+                query = self.my_tasks()
         else:
             model, pending, closed = Feedback, {"NEW"}, {"RESOLVED", "ARCHIVED", "REJECTED", "DUPLICATE"}
             query = select(Feedback)
@@ -357,45 +409,129 @@ class Service:
             query = query.where(model.status.not_in(pending | closed))
         return query.order_by(model.updated_at.desc(), model.id.desc())
 
+    def personal_report(self, kind, *, project_id=None, period=None):
+        require(self.actor.status == "ACTIVE" and kind in {"feedback", "task"})
+        if kind == "feedback":
+            model = Feedback
+            query = select(Feedback).where(Feedback.reporter_id == self.actor.id)
+        else:
+            model = Task
+            mine = Task.tester_id == self.actor.id
+            if "develop" in self.permissions:
+                mine = or_(mine, Task.assignee_id == self.actor.id)
+            query = select(Task).where(mine)
+        if project_id is not None:
+            query = query.where(model.project_id == project_id)
+        if period is not None:
+            start, end = period
+            query = query.where(model.created_at >= start, model.created_at < end)
+        return query.order_by(model.created_at.desc(), model.id.desc())
+
+    def my_tasks(self):
+        require(self.actor.status == "ACTIVE")
+        mine = Task.tester_id == self.actor.id
+        if "develop" in self.permissions:
+            mine = or_(mine, and_(Task.assignee_id == self.actor.id, Task.status.not_in(TEST_HANDOFF)))
+        return select(Task).where(mine)
+
+    def assignment_candidates(self, task):
+        self.check("operate")
+        query = select(User).where(User.status == "ACTIVE").order_by(User.name, User.id)
+        if task.status in TEST_HANDOFF:
+            if task.assignee_id is not None:
+                query = query.where(User.id != task.assignee_id)
+            return query
+        return query.join(RoleAssignment).where(RoleAssignment.role == "DEVELOPER")
+
     def assign(self, task_id, user_id):
         self.check("operate")
         task = self.task(task_id)
         user = self.user(user_id)
+        if task.status in TEST_HANDOFF:
+            self.assign_testing(task, user)
+            return
         require(user.status == "ACTIVE" and self.db.get(RoleAssignment, (user_id, "DEVELOPER")),
                 "کاربر باید توسعه‌دهندهٔ فعال باشد.")
         require(task.status != "DONE", "وظیفه تکمیل شده است.")
+        require(user_id != task.tester_id, "مسئول اجرا و تست باید دو نفر متفاوت باشند.")
         previous = task.assignee_id
         if previous == user_id:
             return
         task.assignee_id, task.status = user_id, "ASSIGNED"
         audit(self.db, self.actor, "task_assigned", task_id=task.id, previous=previous, assignee=user_id)
-        notify(self.db, user_id, f"وظیفهٔ {task.id} به شما واگذار شد.")
+        notify_item(self.db, user_id, task, f"وظیفهٔ {task.id} به شما واگذار شد.")
         if previous:
-            notify(self.db, previous, f"مسئول وظیفهٔ {task.id} تغییر کرد.")
+            notify_item(self.db, previous, task, f"مسئول وظیفهٔ {task.id} تغییر کرد.")
 
-    def task_change(self, task_id, status, reason=None):
-        task = self.task(task_id)
+    def assign_testing(self, task, user):
+        require(user.status == "ACTIVE" and user.id != task.assignee_id,
+                "تست را به یک کاربر فعال دیگر واگذار کنید.")
+        require(task.status == "TESTING" or (task.status == "READY_FOR_APPROVAL" and task.tester_id is None),
+                "تست این وظیفه پایان یافته است.")
+        if task.tester_id == user.id:
+            return
+        previous = task.tester_id
+        task.tester_id = user.id
+        audit(self.db, self.actor, "tester_assigned", task_id=task.id, previous=previous, tester_id=user.id)
+        if task.status == "READY_FOR_APPROVAL":
+            task.status = "TESTING"
+            audit(self.db, self.actor, "task_status", task_id=task.id,
+                  before="READY_FOR_APPROVAL", after="TESTING")
+        if task.status == "TESTING":
+            notify_item(self.db, user.id, task, f"تست وظیفهٔ {task.id} به شما واگذار شد.",
+                        [[("باز کردن وظیفه", f"task:{task.id}")]])
+        if previous:
+            notify_item(self.db, previous, task, f"مسئول تست وظیفهٔ {task.id} تغییر کرد.")
+
+    def task_transitions(self, task):
         allowed = set()
         if task.assignee_id == self.actor.id and "develop" in self.permissions:
             allowed.update(DEVELOPER_TRANSITIONS.get(task.status, set()))
-        if "operate" in self.permissions:
-            allowed.update(REVIEW_TRANSITIONS.get(task.status, set()))
-        require(status in allowed, "تغییر وضعیت مجاز نیست.")
-        if status in {"BLOCKED", "CHANGES_REQUESTED"}:
+        if task.status == "TESTING" and task.tester_id == self.actor.id:
+            allowed.update({"READY_FOR_APPROVAL", "CHANGES_REQUESTED"})
+        if task.status == "READY_FOR_APPROVAL" and task.tester_id is not None and "operate" in self.permissions:
+            allowed.update({"DONE", "CHANGES_REQUESTED"})
+        return allowed
+
+    def task_change(self, task_id, status, reason=None):
+        task = self.task(task_id)
+        require(status in self.task_transitions(task), "تغییر وضعیت مجاز نیست.")
+        if status in {"BLOCKED", "CHANGES_REQUESTED", "READY_FOR_APPROVAL"}:
             self.comment(task, reason or "", True)
         before = task.status
         task.status = status
+        if status == "CHANGES_REQUESTED":
+            task.tester_id = None
         audit(self.db, self.actor, "task_status", task_id=task.id, before=before, after=status)
         if status == "DONE" and task.feedback_id is not None:
             self.set_feedback_status(self.db.get(Feedback, task.feedback_id), "RESOLVED")
         if task.assignee_id and task.assignee_id != self.actor.id:
-            notify(self.db, task.assignee_id, f"وضعیت وظیفهٔ {task.id} به «{STATUSES[status]}» تغییر کرد.")
-        if status in {"TESTING", "BLOCKED"}:
-            operators = self.db.scalars(select(RoleAssignment.user_id).where(
-                RoleAssignment.role.in_(PRIVILEGED)).distinct())
-            for user_id in operators:
+            notify_item(self.db, task.assignee_id, task,
+                        f"وضعیت وظیفهٔ {task.id} به «{STATUSES[status]}» تغییر کرد.")
+        if status == "TESTING" and task.tester_id:
+            notify_item(self.db, task.tester_id, task, f"وظیفهٔ {task.id} آمادهٔ تست است.",
+                        [[("بررسی تست", f"task:{task.id}")]])
+        if status in {"TESTING", "BLOCKED", "READY_FOR_APPROVAL"}:
+            operators = self.db.scalars(select(User).join(RoleAssignment).where(
+                User.status == "ACTIVE", RoleAssignment.role.in_(PRIVILEGED)).distinct())
+            for operator in operators:
+                user_id = operator.id
                 if user_id != self.actor.id:
-                    notify(self.db, user_id, f"وظیفهٔ {task.id} به وضعیت «{STATUSES[status]}» رسید.")
+                    notify_item(self.db, user_id, task, f"وظیفهٔ {task.id} به وضعیت «{STATUSES[status]}» رسید.",
+                                [[("باز کردن وظیفه", f"task:{task.id}")]])
+
+    def test_queue(self, category):
+        query = select(Task)
+        if category == "testing":
+            self.check("operate")
+            query = query.where(or_(Task.status == "TESTING", (
+                (Task.status == "READY_FOR_APPROVAL") & Task.tester_id.is_(None)
+            )))
+        else:
+            self.check("operate")
+            require(category == "approval")
+            query = query.where(Task.status == "READY_FOR_APPROVAL", Task.tester_id.is_not(None))
+        return query.order_by(Task.updated_at.asc(), Task.id)
 
     def edit_task(self, task_id, title, description):
         self.check("operate")
@@ -430,13 +566,94 @@ class Service:
         self.db.add(Comment(author_id=self.actor.id, body=clean(body, 2000), internal=internal, **reference))
         audit(self.db, self.actor, "comment_added", internal=internal, **reference)
 
-    def report(self, project_id=None, assignee_id=None):
+    def action_queues(self):
+        self.check("operate")
+        tasks = select(Task)
+        return {
+            "new": select(Feedback).where(Feedback.status == "NEW"),
+            "unassigned": tasks.where(Task.status == "OPEN", Task.assignee_id.is_(None)),
+            "accept": tasks.where(Task.status == "ASSIGNED"),
+            "test": tasks.where(Task.tester_id.is_(None), Task.status.in_(TEST_HANDOFF)),
+            "approval": tasks.where(Task.status == "READY_FOR_APPROVAL", Task.tester_id.is_not(None)),
+        }
+
+    def stale_items(self, days):
+        self.check("operate")
+        cutoff = now() - timedelta(days=days)
+        rows = []
+        for model, id_key, stage_actions, closed in (
+            (Feedback, "feedback_id", {"feedback_status"}, {"RESOLVED", "ARCHIVED", "REJECTED", "DUPLICATE"}),
+            (Task, "task_id", {"task_status", "task_assigned", "tester_assigned"}, {"DONE"}),
+        ):
+            last_move = select(func.max(Audit.created_at)).where(
+                Audit.action.in_(stage_actions), Audit.details[id_key].as_integer() == model.id,
+            ).correlate(model).scalar_subquery()
+            since = func.coalesce(last_move, model.created_at)
+            rows.extend(self.db.execute(select(model, since).where(model.status.not_in(closed), since < cutoff)))
+        return sorted(rows, key=lambda row: (row[1], row[0].__tablename__, row[0].id))
+
+    def project_report(self, project_id, period):
+        self.check("operate")
+        project = self.db.get(Project, project_id)
+        require(project is not None, "پروژه یافت نشد.")
+        tasks = select(Task).where(Task.project_id == project_id)
+        start, end = period
+        completion = select(Audit.id).where(
+            Audit.action == "task_status",
+            Audit.details["task_id"].as_integer() == Task.id,
+            Audit.details["after"].as_string() == "DONE",
+            Audit.created_at >= start,
+            Audit.created_at < end,
+        ).exists()
+        return project, {
+            "new": select(Feedback).where(Feedback.project_id == project_id, Feedback.status == "NEW"),
+            "active": tasks.where(Task.status.in_({"IN_PROGRESS", "CHANGES_REQUESTED", "TESTING"})),
+            "blocked": tasks.where(Task.status == "BLOCKED"),
+            "approval": tasks.where(Task.status == "READY_FOR_APPROVAL", Task.tester_id.is_not(None)),
+            "done": tasks.where(Task.status == "DONE", completion),
+        }
+
+    def monthly_trend(self, project_id, period):
+        self.check("operate")
+        project = self.db.get(Project, project_id) if project_id else None
+        require(not project_id or project is not None, "پروژه یافت نشد.")
+        start, end = period
+        feedback = select(Feedback.reporter_id.label("user_id")).where(
+            Feedback.created_at >= start, Feedback.created_at < end
+        )
+        events = select(Audit).where(Audit.created_at >= start, Audit.created_at < end)
+        task_events = events.join(Task, Task.id == Audit.details["task_id"].as_integer())
+        resolved = events.join(Feedback, Feedback.id == Audit.details["feedback_id"].as_integer()).where(
+            Audit.action == "feedback_status", Audit.details["after"].as_string() == "RESOLVED"
+        )
+        if project is not None:
+            feedback = feedback.where(Feedback.project_id == project.id)
+            task_events = task_events.where(Task.project_id == project.id)
+            resolved = resolved.where(Feedback.project_id == project.id)
+
+        registered = dict(self.db.execute(feedback.group_by(Feedback.reporter_id).with_only_columns(
+            Feedback.reporter_id, func.count()
+        )).all())
+        by_status = Audit.details["after"].as_string()
+        counts = dict(self.db.execute(task_events.where(
+            Audit.action == "task_status", by_status.in_({"DONE", "CHANGES_REQUESTED"})
+        ).with_only_columns(by_status, func.count()).group_by(by_status)).all())
+        recipient = case((Audit.action == "task_assigned", Audit.details["assignee"].as_integer()),
+                         else_=Audit.details["tester_id"].as_integer())
+        assigned = dict(self.db.execute(task_events.where(
+            Audit.action.in_({"task_assigned", "tester_assigned"})
+        ).with_only_columns(recipient, func.count(func.distinct(Task.id))).group_by(recipient)).all())
+        users = self.db.scalars(select(User).where(User.id.in_(registered.keys() | assigned.keys()))
+                                .order_by(User.name, User.id)).all()
+        return project, (
+            sum(registered.values()), self.db.scalar(select(func.count()).select_from(resolved.subquery())),
+            counts.get("DONE", 0), counts.get("CHANGES_REQUESTED", 0),
+        ), [(user, registered.get(user.id, 0), assigned.get(user.id, 0)) for user in users]
+
+    def report(self, assignee_id=None):
         self.check("operate")
         feedback = select(Feedback.status, func.count()).group_by(Feedback.status)
         tasks = select(Task.status, func.count()).group_by(Task.status)
-        if project_id:
-            feedback = feedback.where(Feedback.project_id == project_id)
-            tasks = tasks.where(Task.project_id == project_id)
         if assignee_id:
             tasks = tasks.where(Task.assignee_id == assignee_id)
             feedback = feedback.join(Task).where(Task.assignee_id == assignee_id)

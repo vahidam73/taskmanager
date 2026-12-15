@@ -55,10 +55,14 @@ def test_postgresql_duplicate_updates_are_serialized(database, settings):
     update = Update.model_validate({"update_id": 88, "message": {
         "from": {"id": 200, "first_name": "کاربر"}, "chat": {"id": 200, "type": "private"}, "text": "/start",
     }})
+    name = Update.model_validate({"update_id": 89, "message": {
+        "from": {"id": 200}, "chat": {"id": 200, "type": "private"}, "text": "محمد احمدی",
+    }})
     with httpx.Client(transport=httpx.MockTransport(lambda request: pytest.fail(str(request)))) as client:
         runtime = Runtime(database, settings, BaleClient("test", client))
         with ThreadPoolExecutor(max_workers=4) as threads:
             list(threads.map(runtime.update, [update] * 8))
+            list(threads.map(runtime.update, [name] * 8))
     with Session(database) as db:
-        for model in (User, ReceivedUpdate, Outbox, Audit):
-            assert db.scalar(select(func.count()).select_from(model)) == 1
+        for model, count in ((User, 1), (ReceivedUpdate, 2), (Outbox, 2), (Audit, 1)):
+            assert db.scalar(select(func.count()).select_from(model)) == count

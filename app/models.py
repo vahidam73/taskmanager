@@ -99,6 +99,7 @@ class Task(Base):
     feedback_id: Mapped[int | None] = mapped_column(ForeignKey("feedback.id"), unique=True)
     project_id: Mapped[int | None] = mapped_column(ForeignKey("projects.id", name="fk_tasks_project"), index=True)
     assignee_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    tester_id: Mapped[int | None] = mapped_column(ForeignKey("users.id", name="fk_tasks_tester"), index=True)
     title: Mapped[str] = mapped_column(String(150))
     description: Mapped[str] = mapped_column(Text)
     priority: Mapped[str] = mapped_column(String(20))

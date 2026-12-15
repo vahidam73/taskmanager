@@ -1,19 +1,20 @@
 from uuid import uuid4
 from zoneinfo import ZoneInfo
-from datetime import timezone
+from datetime import datetime, timezone
 
 import jdatetime
-from sqlalchemy import select
+from sqlalchemy import func, select
 
-from app.models import Attachment, Audit, Center, Comment, Conversation, Feedback, Project, Task, User
+from app.models import Attachment, Audit, Center, Comment, Conversation, Feedback, Outbox, Project, Task, User, now
 from app.services import (
-    CATEGORIES, DELEGABLE, DEVELOPER_TRANSITIONS, FEEDBACK_TRANSITIONS, PRIORITIES, REVIEW_TRANSITIONS,
-    SOURCES, STATUSES, DelegationService, Service, audit, clean, require, send,
+    AWAITING_NAME, CATEGORIES, DELEGABLE, FEEDBACK_TRANSITIONS, PRIORITIES,
+    SOURCES, STATUSES, DelegationService, Service, attachment_scope, audit, clean, item_message, require, send,
 )
 
 DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
 ROLES = {"مهندس سیستم": "REPORTER", "توسعه‌دهنده": "DEVELOPER", "راهبر": "TECH_LEAD", "معاون": "DEPUTY"}
-USER_STATUSES = {"PENDING": "در انتظار", "ACTIVE": "فعال", "REJECTED": "رد شده", "DISABLED": "غیرفعال"}
+USER_STATUSES = {AWAITING_NAME: "ثبت‌نام ناقص", "PENDING": "در انتظار", "ACTIVE": "فعال",
+                 "REJECTED": "رد شده", "DISABLED": "غیرفعال"}
 AUDIT_LABELS = {
     "owner_initialized": "راه‌اندازی مالک", "identity_registered": "درخواست عضویت",
     "privileged_role_changed": "تغییر نقش مدیریتی", "user_approve": "تأیید کاربر",
@@ -26,17 +27,52 @@ AUDIT_LABELS = {
     "delegation_start": "ثبت دورهٔ واگذاری", "delegation_stop": "پایان واگذاری",
     "delegation_emergency": "واگذاری اضطراری", "emergency_configured": "تنظیم واگذاری اضطراری",
     "policy_configured": "تنظیم سیاست سامانه", "owner_recovered": "بازیابی حساب مالک",
+    "tester_assigned": "واگذاری تست",
 }
 CANCEL = [[("منو", "menu")]]
+DRAFT_CANCEL = [[("لغو ثبت فیدبک", "cancel_draft")]]
+TEHRAN = ZoneInfo("Asia/Tehran")
+MONTHS = ("فروردین", "اردیبهشت", "خرداد", "تیر", "مرداد", "شهریور",
+          "مهر", "آبان", "آذر", "دی", "بهمن", "اسفند")
+PROJECT_REPORT_ROWS = {
+    "new": "فیدبک‌های تازه",
+    "active": "وظایف جاری",
+    "blocked": "وظایف مسدود",
+    "approval": "آمادهٔ تأیید نهایی",
+    "done": "تکمیل‌شده در دوره",
+}
+ACTION_QUEUE_TITLES = {
+    "new": "فیدبک‌های تازه",
+    "unassigned": "وظایف بدون مسئول توسعه",
+    "accept": "واگذاری‌های پذیرفته‌نشده",
+    "test": "تست‌های بدون مسئول",
+    "approval": "منتظر تأیید نهایی",
+}
 
 
 def fa(value):
     return str(value).translate(DIGITS)
 
 
+def jalali(value):
+    local = value.replace(tzinfo=value.tzinfo or timezone.utc).astimezone(TEHRAN)
+    return jdatetime.datetime.fromgregorian(datetime=local)
+
+
 def date(value):
-    local = value.replace(tzinfo=value.tzinfo or timezone.utc).astimezone(ZoneInfo("Asia/Tehran"))
-    return fa(jdatetime.datetime.fromgregorian(datetime=local).strftime("%Y/%m/%d %H:%M"))
+    return fa(jalali(value).strftime("%Y/%m/%d %H:%M"))
+
+
+def backlog_period(year, month):
+    require((year == 0 and month == 0) or (1 <= year < 9999 and 0 <= month <= 12),
+            "ماه یا سال نامعتبر است.")
+    if not year:
+        return None
+    next_year = year + (month in {0, 12})
+    next_month = month + 1 if 1 <= month < 12 else 1
+    dates = (jdatetime.date(year, month or 1, 1), jdatetime.date(next_year, next_month, 1))
+    return tuple(datetime.combine(value.togregorian(), datetime.min.time(), TEHRAN).astimezone(timezone.utc)
+                 for value in dates)
 
 
 class Bot:
@@ -65,35 +101,44 @@ class Bot:
             self.db.delete(current)
 
     def menu(self, *, approved=False):
-        self.reset()
+        current = self.state()
+        draft = current is not None and "token" in current.data
+        if not draft or approved:
+            self.reset()
         if self.actor.status != "ACTIVE":
-            if self.actor.status == "PENDING":
+            if self.actor.status == AWAITING_NAME:
+                self.reply("برای ثبت‌نام، نام و نام خانوادگی خود را در یک پیام بفرستید. نمونه: محمد احمدی")
+            elif self.actor.status == "PENDING":
                 self.reply("درخواست عضویت شما ثبت شد. بعد از تأیید مدیر، همین‌جا پیام می‌گیرید.",
                            [[("بررسی وضعیت عضویت", "menu")]])
             else:
                 self.reply("وضعیت عضویت: " + USER_STATUSES[self.actor.status] + "\nبرای پیگیری با مدیر سامانه تماس بگیرید.")
             return
         permissions = self.s.permissions
-        rows = [[("بک‌لاگ من", "backlog")], [("فیدبک‌های من", "mine:0")]]
-        if "submit" in permissions:
+        rows = [[("بک‌لاگ من", "backlog"), ("گزارش من", "myreports")], [("فیدبک‌های من", "mine:0")]]
+        if "submit" in permissions and not draft:
             rows.insert(0, [("ثبت فیدبک جدید", "new")])
-        if "develop" in permissions:
+        if draft and not approved:
+            rows.insert(0, [("ادامهٔ ثبت فیدبک", "resume_draft")])
+        owns_tasks = "develop" in permissions or self.db.scalar(self.s.my_tasks().limit(1)) is not None
+        if owns_tasks:
             rows.append([("وظایف من", "mytasks:0")])
         if "operate" in permissions:
             rows += [[("فیدبک‌های جدید", "incoming:0"), ("همهٔ فیدبک‌ها", "feedbacks:0")],
                      [("همهٔ وظایف", "tasks:0"), ("ثبت وظیفه", "new_task")],
+                     [("در انتظار تست", "testqueue:testing:0"), ("آمادهٔ تأیید نهایی", "testqueue:approval:0")],
                      [("کاربران", "users:0")],
                      [("درخواست‌های عضویت", "pending:0")],
-                     [("گزارش", "reports"), ("تاریخچه", "audit:0")],
+                     [("گزارش مدیریتی", "reports"), ("تاریخچه", "audit:0")],
                      [("ثبت فیدبک دستی", "manual"), ("راهنمای مدیریت", "help")]]
         lines = ["عضویت شما تأیید شد." if approved else "سامانهٔ فیدبک و توسعه"]
         if "submit" in permissions:
             lines.append("برای ثبت فیدبک می‌توانید «ثبت فیدبک جدید» را هم در چت بفرستید.")
-        if "develop" in permissions:
+        if owns_tasks:
             lines.append("برای دیدن کارهای واگذارشده می‌توانید «وظایف من» را در چت بفرستید.")
         self.reply("\n".join(lines), rows)
 
-    def page(self, query, page, action, label, open_action, *, back=None):
+    def page(self, query, page, action, label, open_action, *, back=None, heading=None):
         require(0 <= page <= 1000000)
         items = self.db.scalars(query.offset(page * 8).limit(9)).all()
         rows = [[(label(item)[:65], f"{open_action}:{item.id}")] for item in items[:8]]
@@ -104,9 +149,14 @@ class Bot:
             navigation.append(("بعدی", f"{action}:{page+1}"))
         if navigation:
             rows.append(navigation)
-        self.reply("انتخاب کنید." if items else "موردی پیدا نشد.", rows + (back or CANCEL))
+        prompt = "انتخاب کنید." if items else "موردی پیدا نشد."
+        self.reply(f"{heading}\n{prompt}" if heading else prompt, rows + (back or CANCEL))
 
     def start_feedback(self, data=None, page=0):
+        current = self.state()
+        if data is None and current is not None and "token" in current.data:
+            self.resume_feedback()
+            return
         data = data or {"source": "BALE_BOT"}
         token = data.get("token") or uuid4().hex[:12]
         data = {**data, "token": token}
@@ -122,7 +172,7 @@ class Bot:
             return
         self.step("project", data)
         self.page(projects, page, f"projects:{token}",
-                  lambda item: item.name, f"project:{token}")
+                  lambda item: item.name, f"project:{token}", back=DRAFT_CANCEL)
 
     def choose_project(self, project, data):
         data = {**data, "project_id": project.id}
@@ -139,13 +189,54 @@ class Bot:
         self.step("category", data)
         project = self.db.get(Project, data["project_id"])
         self.reply(f"پروژه: {project.name}\nموضوع فیدبک چیست؟",
-                   [[(label, f"category:{token}:{key}")] for key, label in CATEGORIES.items()] + CANCEL)
+                   [[(label, f"category:{token}:{key}")] for key, label in CATEGORIES.items()] + DRAFT_CANCEL)
+
+    def feedback_prompt(self, step, data):
+        token = data["token"]
+        keys = data.get("attachments", [])
+        if step == "title":
+            self.reply("موضوع را در یک خط بنویسید. مثلاً «خطا در ورود به سامانه».", DRAFT_CANCEL)
+        elif step == "description":
+            self.reply("توضیح اختیاری است. می‌توانید آن را بفرستید یا این مرحله را رد کنید.",
+                       [[("بدون توضیح", f"skipdesc:{token}")]] + DRAFT_CANCEL)
+        elif step == "attachment_choice":
+            self.reply("آیا فایل، تصویر یا ویدیو برای این فیدبک دارید؟",
+                       [[("پیوست دارم", f"addfiles:{token}"), ("بدون پیوست", f"nofiles:{token}")]] + DRAFT_CANCEL)
+        elif step == "files":
+            if keys:
+                body = f"{fa(len(keys))} پیوست دریافت شد. اگر فایل دیگری دارید بفرستید. در پایان «اتمام پیوست‌ها» را بزنید."
+                rows = [[("اتمام پیوست‌ها", f"finishfiles:{token}")]]
+            else:
+                body = "فایل، تصویر یا ویدیو را همین‌جا بفرستید."
+                rows = [[("ادامه بدون پیوست", f"nofiles:{token}")]]
+            self.reply(body, rows + DRAFT_CANCEL)
+        elif step == "confirm":
+            project = self.db.get(Project, data["project_id"])
+            center = self.db.get(Center, data["center_id"]) if data.get("center_id") else None
+            names = [self.db.get(Attachment, key).original_name[:100] for key in keys]
+            files = "\n".join(f"• {name}" for name in names) or "ندارد"
+            self.reply(f"پیش‌نمایش فیدبک\nپروژه: {project.name}\nمرکز: {center.name if center else '—'}\n"
+                       f"دسته: {CATEGORIES[data['category']]}\nعنوان: {data['title']}\n"
+                       f"توضیح: {data.get('description') or 'ندارد'}\nپیوست‌ها:\n{files}",
+                       [[("ثبت نهایی", f"confirm:{token}"), ("افزودن پیوست", f"files:{token}")]] + DRAFT_CANCEL)
+
+    def resume_feedback(self):
+        current = self.state()
+        require(current is not None and "token" in current.data, "پیش‌نویسی برای ادامه وجود ندارد.")
+        if current.step == "project":
+            self.start_feedback(current.data)
+        elif current.step == "center":
+            self.centers(current.data, 0)
+        elif current.step == "category":
+            self.choose_center(current.data, current.data.get("center_id"))
+        else:
+            self.feedback_prompt(current.step, current.data)
 
     def wizard(self, parts, body, media):
         state = self.state()
-        require(state is not None, "این فرم بسته شده است.")
+        require(state is not None and "token" in state.data, "این فرم بسته شده است.")
         data = dict(state.data)
-        if parts and state.step in {"project", "center", "category", "files", "confirm"}:
+        if parts:
             require(len(parts) >= 2 and parts[1] == data["token"], "این دکمه مربوط به فرم قبلی است.")
         token = data["token"]
         action = parts[0] if parts else ""
@@ -162,33 +253,35 @@ class Bot:
         elif action == "category" and state.step == "category" and parts[2] in CATEGORIES:
             data["category"] = parts[2]
             self.step("title", data)
-            self.reply("موضوع را در یک خط بنویسید. مثلاً «خطا در ورود به سامانه».", CANCEL)
+            self.feedback_prompt("title", data)
         elif not parts and state.step == "title" and body:
             data["title"] = clean(body, 150)
             self.step("description", data)
-            self.reply("چه اتفاقی افتاده یا چه تغییری لازم است؟ توضیح را در یک پیام بفرستید.", CANCEL)
-        elif not parts and state.step == "description" and body:
-            data["description"] = clean(body, 2000)
+            self.feedback_prompt("description", data)
+        elif state.step == "description" and (action == "skipdesc" or (not parts and body)):
+            data["description"] = "" if action == "skipdesc" else clean(body, 2000)
+            self.step("attachment_choice", data)
+            self.feedback_prompt("attachment_choice", data)
+        elif action == "addfiles" and state.step == "attachment_choice":
             self.step("files", data)
-            self.reply("اگر فایل یا تصویری دارید، همین‌جا بفرستید. هر وقت آماده بودید، پیش‌نمایش را باز کنید.",
-                       [[("پیش‌نمایش و ثبت", f"preview:{token}")]] + CANCEL)
+            self.feedback_prompt("files", data)
         elif not parts and state.step == "files" and media:
             keys = list(data.get("attachments", []))
             require(len(keys) < 5, "حداکثر ۵ پیوست برای هر فیدبک مجاز است.")
             keys.append(self.attachments.save(self.s, *media))
-            self.step("files", {**data, "attachments": keys})
-            self.reply("پیوست دریافت شد.", [[("بازبینی", f"preview:{token}")]] + CANCEL)
-        elif action == "preview" and state.step == "files":
+            data["attachments"] = keys
+            self.step("files", data)
+            self.feedback_prompt("files", data)
+        elif (action == "nofiles" and state.step in {"attachment_choice", "files"}) or (
+            action in {"finishfiles", "preview"} and state.step == "files"
+        ):
+            require(action != "nofiles" or not data.get("attachments"), "برای ادامه «اتمام پیوست‌ها» را بزنید.")
+            require(action != "finishfiles" or data.get("attachments"), "ابتدا یک پیوست بفرستید.")
             self.step("confirm", data)
-            project = self.db.get(Project, data["project_id"])
-            center = self.db.get(Center, data["center_id"]) if data.get("center_id") else None
-            self.reply(f"پروژه: {project.name}\nمرکز: {center.name if center else '—'}\n"
-                       f"دسته: {CATEGORIES[data['category']]}\n{data['title']}\n{data['description']}\n"
-                       f"تعداد پیوست: {fa(len(data.get('attachments', [])))}",
-                       [[("تأیید ثبت", f"confirm:{token}"), ("بازگشت به پیوست‌ها", f"files:{token}")]] + CANCEL)
+            self.feedback_prompt("confirm", data)
         elif action == "files" and state.step == "confirm":
             self.step("files", data)
-            self.reply("پیوست‌ها را ارسال کنید.", [[("بازبینی", f"preview:{token}")]] + CANCEL)
+            self.feedback_prompt("files", data)
         elif action == "confirm" and state.step == "confirm":
             item = self.s.new_feedback(data)
             for key in data.get("attachments", []):
@@ -197,7 +290,7 @@ class Bot:
                 attachment.feedback_id = item.id
                 audit(self.db, self.actor, "attachment_added", feedback_id=item.id, key=key)
             self.reset()
-            self.reply(f"فیدبک ثبت شد. شمارهٔ پیگیری: {item.ticket_number}",
+            self.reply(item_message(self.db, item, f"فیدبک ثبت شد. شمارهٔ پیگیری: {item.ticket_number}"),
                        [[("مشاهدهٔ فیدبک", f"feedback:{item.id}"), ("منوی اصلی", "menu")]])
         else:
             require(False, "ورودی با مرحلهٔ فعلی فرم سازگار نیست.")
@@ -212,7 +305,7 @@ class Bot:
             rows.append([("قبلی", f"centers:{token}:{page-1}")])
         if len(items) > 8:
             rows.append([("بعدی", f"centers:{token}:{page+1}")])
-        self.reply("مرکز را انتخاب کنید.", rows + [[("بدون مرکز", f"center:{token}:0")]] + CANCEL)
+        self.reply("مرکز را انتخاب کنید.", rows + [[("بدون مرکز", f"center:{token}:0")]] + DRAFT_CANCEL)
 
     def show(self, kind, item_id):
         is_task = kind == "task"
@@ -222,19 +315,19 @@ class Bot:
         if is_task:
             heading = f"وظیفهٔ {fa(item.id)}"
             rows += [[("نظر فنی", f"note:task:{item.id}"), ("ارسال پیوست", f"upload:{item.id}")]]
-            if item.feedback_id is not None:
+            if item.feedback_id is not None and (operational or item.assignee_id == self.actor.id):
                 rows.append([("فیدبک مرتبط", f"feedback:{item.feedback_id}")])
-            transitions = set()
-            if item.assignee_id == self.actor.id and "develop" in self.s.permissions:
-                transitions |= DEVELOPER_TRANSITIONS.get(item.status, set())
-            if operational:
-                transitions |= REVIEW_TRANSITIONS.get(item.status, set())
+            transitions = self.s.task_transitions(item)
+            if operational and item.status != "DONE" and (item.status != "READY_FOR_APPROVAL" or item.tester_id is None):
                 rows.append([("واگذاری", f"assign:{item.id}:0")])
             for status in sorted(transitions):
-                label = "پذیرش و شروع" if item.status == "ASSIGNED" and status == "IN_PROGRESS" else STATUSES[status]
+                label = {"READY_FOR_APPROVAL": "تأیید تست", "DONE": "تأیید نهایی",
+                         "CHANGES_REQUESTED": "نیازمند اصلاح"}.get(status, STATUSES[status])
+                if item.status == "ASSIGNED" and status == "IN_PROGRESS":
+                    label = "پذیرش و شروع"
                 rows.append([(label, f"ts:{item.id}:{status}")])
         else:
-            heading = f"{item.ticket_number} · {CATEGORIES[item.category]}"
+            heading = f"{item.ticket_number} · {CATEGORIES[item.category]}\nثبت‌کننده: {self.s.user(item.reporter_id).name}"
             rows.append([("چرخهٔ پیگیری", f"history:{item.id}")])
             if operational:
                 rows.append([("نظر داخلی", f"note:feedback:{item.id}")])
@@ -248,13 +341,17 @@ class Bot:
                 rows.append([("افزودن اطلاعات", f"supplement:{item.id}")])
         if operational:
             rows.append([("اولویت", f"prior:{kind}:{item.id}")])
-        rows.append([("نظرها", f"notes:{kind}:{item.id}:0"), ("پیوست‌ها", f"attachments:{kind}:{item.id}:0")])
+        rows.append([("تاریخچهٔ نظرها", f"notes:{kind}:{item.id}"), ("پیوست‌ها", f"attachments:{kind}:{item.id}:0")])
         rows.append([("بک‌لاگ من", "backlog")])
         priority = f"\nاولویت: {PRIORITIES[item.priority]}" if operational or is_task else ""
         if item.project_id is not None:
             priority += f"\nپروژه: {self.db.get(Project, item.project_id).name}"
         if is_task and item.assignee_id and operational:
             priority += f"\nمسئول: {self.s.user(item.assignee_id).name}"
+        if is_task and item.tester_id and operational:
+            priority += f"\nمسئول تست: {self.s.user(item.tester_id).name}"
+        if is_task and operational and item.tester_id is None and item.status in {"TESTING", "READY_FOR_APPROVAL"}:
+            priority += "\nبرای شروع تست، از دکمهٔ «واگذاری» استفاده کنید."
         if not is_task and self.s.state.show_assignee and item.reporter_id == self.actor.id:
             assignee_id = self.db.scalar(select(Task.assignee_id).where(Task.feedback_id == item.id))
             if assignee_id:
@@ -262,34 +359,182 @@ class Bot:
         self.reply(f"{heading}\n{item.title}\n{item.description}\n"
                    f"وضعیت: {STATUSES[item.status]}{priority}\nثبت: {date(item.created_at)}", rows + CANCEL)
 
-    def notes(self, kind, item_id, page):
-        require(0 <= page <= 1000000)
+    def comment_history(self, kind, item_id):
+        require(kind in {"task", "feedback"})
         is_task = kind == "task"
-        if is_task:
-            self.s.task(item_id)
-        else:
-            self.s.feedback(item_id)
+        item = self.s.task(item_id) if is_task else self.s.feedback(item_id)
         column = Comment.task_id if is_task else Comment.feedback_id
-        query = select(Comment).where(column == item_id)
+        query = select(Comment, User.name).join(User, User.id == Comment.author_id).where(column == item_id)
         if not is_task and "operate" not in self.s.permissions:
             query = query.where(Comment.internal.is_(False))
-        items = self.db.scalars(query.order_by(Comment.id.desc()).offset(page).limit(2)).all()
-        rows = [[("بازگشت", f"{kind}:{item_id}")]]
-        if page:
-            rows.append([("نظر جدیدتر", f"notes:{kind}:{item_id}:{page-1}")])
-        if len(items) > 1:
-            rows.append([("نظر قدیمی‌تر", f"notes:{kind}:{item_id}:{page+1}")])
-        self.reply(f"{date(items[0].created_at)}\n{items[0].body}" if items else "نظری ثبت نشده است.", rows)
+        entries = [
+            f"{date(comment.created_at)} · {author}\n{comment.body}"
+            for comment, author in self.db.execute(query.order_by(Comment.created_at, Comment.id))
+        ]
+        heading = f"تاریخچهٔ نظرهای وظیفهٔ {fa(item_id)}" if is_task else f"تاریخچهٔ نظرهای {item.ticket_number}"
+        return heading, "\n\n".join(entries) or "نظری ثبت نشده است."
 
-    def report(self, project_id=None, developer_id=None):
-        feedback, tasks = self.s.report(project_id, developer_id)
+    def notes(self, kind, item_id):
+        heading, history = self.comment_history(kind, item_id)
+        message = f"{heading}\n\n{history}"
+        if len(message.encode("utf-16-le")) // 2 < 4096:
+            self.reply(message, [[("بازگشت", f"{kind}:{item_id}")]])
+            return
+        self.db.add(Outbox(method="comment_history", payload={
+            "chat_id": self.actor.bale_id, "kind": kind, "item_id": item_id,
+        }))
+
+    def report(self, developer_id=None):
+        feedback, tasks = self.s.report(developer_id)
         lines = ["گزارش فیدبک", *(f"{STATUSES[key]}: {fa(value)}" for key, value in feedback),
                  "گزارش وظایف", *(f"{STATUSES[key]}: {fa(value)}" for key, value in tasks)]
         self.reply("\n".join(lines), CANCEL)
 
+    def project_dashboard(self, project_id, year, month):
+        period = backlog_period(year, month)
+        require(period is not None)
+        project, queries = self.s.project_report(project_id, period)
+        label = f"{MONTHS[month - 1]} {fa(year)}" if month else f"سال {fa(year)}"
+        rows = []
+        for key, title in PROJECT_REPORT_ROWS.items():
+            count = self.db.scalar(select(func.count()).select_from(queries[key].subquery()))
+            rows.append([(f"{title} · {fa(count)}", f"pritems:{project_id}:{year}:{month}:{key}:0")])
+        rows.extend([[("تغییر دورهٔ تکمیل", f"prmonths:{project_id}:{year}")],
+                     [("انتخاب پروژه", "reportprojects:0")]])
+        self.reply(f"وضعیت پروژهٔ {project.name}\nدورهٔ تکمیل: {label}\n"
+                   "چهار دستهٔ اول وضعیت فعلی پروژه را نشان می‌دهند.", rows)
+
+    def project_report_items(self, project_id, year, month, category, page):
+        period = backlog_period(year, month)
+        require(period is not None and category in PROJECT_REPORT_ROWS)
+        project, queries = self.s.project_report(project_id, period)
+        kind = "feedback" if category == "new" else "task"
+        model = Feedback if kind == "feedback" else Task
+        self.page(queries[category].order_by(model.updated_at.desc(), model.id.desc()), page,
+                  f"pritems:{project_id}:{year}:{month}:{category}",
+                  lambda item: self.report_item_label(kind, item), kind,
+                  back=[[("بازگشت به وضعیت پروژه", f"prview:{project_id}:{year}:{month}")]],
+                  heading=f"{project.name} · {PROJECT_REPORT_ROWS[category]}")
+
+    def project_report_months(self, project_id, year):
+        self.s.check("operate")
+        require(self.db.get(Project, project_id) is not None, "پروژه یافت نشد.")
+        require(year > 0)
+        backlog_period(year, 0)
+        buttons = [(name, f"prview:{project_id}:{year}:{index}") for index, name in enumerate(MONTHS, 1)]
+        rows = [buttons[index:index + 3] for index in range(0, len(buttons), 3)]
+        navigation = [("سال قبل", f"prmonths:{project_id}:{year - 1}")] if year > 1 else []
+        if year < jalali(now()).year:
+            navigation.append(("سال بعد", f"prmonths:{project_id}:{year + 1}"))
+        rows.append([("کل سال", f"prview:{project_id}:{year}:0")])
+        if navigation:
+            rows.append(navigation)
+        rows.append([("انتخاب پروژه", "reportprojects:0")])
+        self.reply(f"دورهٔ تکمیل در سال {fa(year)}", rows)
+
+    def actions_report(self):
+        queues = self.s.action_queues()
+        rows = []
+        for key, title in ACTION_QUEUE_TITLES.items():
+            count = self.db.scalar(select(func.count()).select_from(queues[key].subquery()))
+            rows.append([(f"{title} · {fa(count)}", f"actionitems:{key}:0")])
+        self.reply("نیازمند اقدام", rows + [[("گزارش مدیریتی", "reports")]])
+
+    def action_items(self, key, page):
+        queues = self.s.action_queues()
+        require(key in queues)
+        kind = "feedback" if key == "new" else "task"
+        model = Feedback if kind == "feedback" else Task
+        self.page(queues[key].order_by(model.updated_at, model.id), page, f"actionitems:{key}",
+                  lambda item: self.report_item_label(kind, item), kind,
+                  back=[[("بازگشت به نیازمند اقدام", "actionsreport")]], heading=ACTION_QUEUE_TITLES[key])
+
+    def stale_stage(self, item):
+        if isinstance(item, Feedback):
+            owner = self.s.user(item.reporter_id).name if item.status == "NEEDS_INFORMATION" else "مدیریت"
+            if item.status == "CONVERTED_TO_TASK":
+                task = self.db.scalar(select(Task).where(Task.feedback_id == item.id))
+                if task:
+                    _, owner = self.stale_stage(task)
+            return f"فیدبک: {STATUSES[item.status]}", owner
+        if item.status == "TESTING" or (item.status == "READY_FOR_APPROVAL" and item.tester_id is None):
+            if item.tester_id:
+                return "در انتظار تست", self.s.user(item.tester_id).name
+            return "در انتظار واگذاری تست", "مدیریت"
+        if item.status == "READY_FOR_APPROVAL":
+            return "در انتظار تأیید نهایی", "مدیریت"
+        if item.assignee_id is None:
+            return "در انتظار واگذاری توسعه", "مدیریت"
+        return f"وظیفه: {STATUSES[item.status]}", self.s.user(item.assignee_id).name
+
+    def stale_report(self, days, page):
+        require(days in {3, 5, 7, 14} and 0 <= page <= 1000000)
+        items = self.s.stale_items(days)
+        current = now()
+        counts = {}
+        for item, _ in items:
+            stage, _ = self.stale_stage(item)
+            counts[stage] = counts.get(stage, 0) + 1
+        lines = [f"موارد بیش از {fa(days)} روز در مرحلهٔ فعلی: {fa(len(items))}"]
+        lines.extend(f"{stage}: {fa(count)}" for stage, count in counts.items())
+        rows = []
+        for item, since in items[page * 6:page * 6 + 6]:
+            kind = "feedback" if isinstance(item, Feedback) else "task"
+            reference = item.ticket_number if kind == "feedback" else f"وظیفهٔ {fa(item.id)}"
+            stage, owner = self.stale_stage(item)
+            age = (current - since.replace(tzinfo=since.tzinfo or timezone.utc)).days
+            lines.append(f"\n{reference} · {item.title}\n{stage} · {fa(age)} روز · مسئول: {owner}")
+            rows.append([(f"باز کردن {reference}", f"{kind}:{item.id}")])
+        navigation = [("قبلی", f"stale:{days}:{page - 1}")] if page else []
+        if (page + 1) * 6 < len(items):
+            navigation.append(("بعدی", f"stale:{days}:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        rows.append([(f"{fa(value)} روز", f"stale:{value}:0") for value in (3, 5, 7, 14)])
+        self.reply("\n".join(lines), rows + [[("گزارش مدیریتی", "reports")]])
+
+    def monthly_trend(self, project_id, year, month, page):
+        period = backlog_period(year, month)
+        require(period is not None and 0 <= page <= 1000000)
+        project, totals, people = self.s.monthly_trend(project_id, period)
+        label = f"{MONTHS[month - 1]} {fa(year)}" if month else f"سال {fa(year)}"
+        lines = [f"روند ماهانه · {label}", f"پروژه: {project.name if project else 'همهٔ پروژه‌ها'}", ""]
+        for title, total in zip(("فیدبک ثبت‌شده", "فیدبک حل‌شده", "وظیفهٔ تکمیل‌شده", "بازگشت برای اصلاح"), totals):
+            lines.append(f"{title}: {fa(total)}")
+        lines.extend(["", "آمار کاربران · فیدبک ثبت‌شده / وظیفهٔ واگذارشده برای توسعه یا تست"])
+        start = page * 8
+        current = people[start:start + 8]
+        lines.extend(f"{user.name} · شناسهٔ {fa(user.id)}: {fa(feedback)} / {fa(tasks)}"
+                     for user, feedback, tasks in current)
+        if not current:
+            lines.append("در این دوره موردی ثبت نشده است.")
+        prefix = f"trend:{project_id}:{year}:{month}"
+        navigation = [("قبلی", f"{prefix}:{page - 1}")] if page else []
+        if start + 8 < len(people):
+            navigation.append(("بعدی", f"{prefix}:{page + 1}"))
+        rows = [navigation] if navigation else []
+        rows += [[("پروژه", f"trendprojects:{year}:{month}:0"), ("ماه و سال", f"trendmonths:{project_id}:{year}")],
+                 [("گزارش مدیریتی", "reports")]]
+        self.reply("\n".join(lines), rows)
+
+    def trend_months(self, project_id, year):
+        self.s.check("operate")
+        require(year > 0)
+        backlog_period(year, 0)
+        buttons = [(name, f"trend:{project_id}:{year}:{month}:0") for month, name in enumerate(MONTHS, 1)]
+        rows = [buttons[index:index + 3] for index in range(0, len(buttons), 3)]
+        navigation = [("سال قبل", f"trendmonths:{project_id}:{year - 1}")] if year > 1 else []
+        if year < jalali(now()).year:
+            navigation.append(("سال بعد", f"trendmonths:{project_id}:{year + 1}"))
+        rows.append([("کل سال", f"trend:{project_id}:{year}:0:0")])
+        if navigation:
+            rows.append(navigation)
+        self.reply(f"ماه گزارش در سال {fa(year)} را انتخاب کنید.", rows + [[("گزارش مدیریتی", "reports")]])
+
     def history(self, feedback_id):
         item, events = self.s.feedback_history(feedback_id)
-        heading = f"چرخهٔ پیگیری {item.ticket_number}\nوضعیت فعلی: {STATUSES[item.status]}"
+        heading = (f"چرخهٔ پیگیری {item.ticket_number}\nثبت‌کننده: {self.s.user(item.reporter_id).name}"
+                   f"\nوضعیت فعلی: {STATUSES[item.status]}")
         lines = [f"{date(item.created_at)} · ثبت فیدبک"]
         for event in events:
             if event.action in {"feedback_status", "task_status"}:
@@ -313,7 +558,16 @@ class Bot:
         self.reply("\n".join([heading, *lines]), [[("بازگشت به فیدبک", f"feedback:{item.id}")]])
 
     def handle(self, parts, body, media):
-        if body in {"/start", "/menu", "/cancel", "منو", "منوی اصلی", "لغو"} or parts == ["menu"]:
+        if body in {"/cancel", "لغو"}:
+            self.reset()
+            self.menu()
+            return
+        if body in {"/start", "/menu", "منو", "منوی اصلی"} or parts == ["menu"]:
+            self.menu()
+            return
+        if self.actor.status == AWAITING_NAME:
+            if body and not parts:
+                self.s.request_membership(body)
             self.menu()
             return
         require(self.actor.status == "ACTIVE", "حساب شما هنوز دسترسی فعال ندارد.")
@@ -334,8 +588,16 @@ class Bot:
                 self.input(body, media)
             return
         action, *args = parts
-        if action in {"projects", "project", "centers", "center", "category", "preview", "files", "confirm"}:
+        if action in {"projects", "project", "centers", "center", "category", "skipdesc",
+                      "addfiles", "nofiles", "finishfiles", "preview", "files", "confirm"}:
             self.wizard(parts, body, media)
+        elif action == "resume_draft":
+            self.resume_feedback()
+        elif action == "cancel_draft":
+            current = self.state()
+            require(current is not None and "token" in current.data, "فرم فعالی برای لغو وجود ندارد.")
+            self.reset()
+            self.menu()
         elif action == "new":
             self.start_feedback()
         elif action == "setup_project":
@@ -353,22 +615,45 @@ class Bot:
         elif action == "backlog":
             self.backlog_menu()
         elif action == "backloglist":
-            kind, category, page = args
-            query = self.s.backlog(kind, category)
-            self.page(query, int(page), f"backloglist:{kind}:{category}",
-                      lambda item: f"{STATUSES[item.status]} · {item.title}", kind,
-                      back=[[("بازگشت به بک‌لاگ", "backlog")]])
+            kind, category, page, *_ = args
+            self.page(self.s.backlog(kind, category), int(page), f"backloglist:{kind}:{category}",
+                      lambda item: self.report_item_label(kind, item),
+                      kind, back=[[("بازگشت به بک‌لاگ", "backlog")]])
+        elif action == "myreports":
+            self.reply("گزارش من", [[("فیدبک‌های من", "mrlist:feedback:0:0:0:0"),
+                                     ("وظایف من", "mrlist:task:0:0:0:0")]] + CANCEL)
+        elif action == "mrlist":
+            kind, project, year, month, page = args
+            self.personal_report_list(kind, int(page), int(project), int(year), int(month))
+        elif action == "mrprojects":
+            kind, year, month, page = args
+            self.s.personal_report(kind)
+            self.page(select(Project).order_by(Project.name, Project.id), int(page),
+                      f"mrprojects:{kind}:{year}:{month}", lambda project: project.name,
+                      f"mrproject:{kind}:{year}:{month}",
+                      back=[[("همهٔ پروژه‌ها", f"mrlist:{kind}:0:{year}:{month}:0")],
+                            [("بازگشت به گزارش من", "myreports")]], heading="پروژه را انتخاب کنید.")
+        elif action == "mrproject":
+            kind, year, month, project = args
+            self.personal_report_list(kind, 0, int(project), int(year), int(month))
+        elif action == "mryears":
+            kind, project, page = args
+            self.personal_report_years(kind, int(project), int(page))
+        elif action == "mrmonths":
+            kind, project, year = args
+            self.personal_report_months(kind, int(project), int(year))
         elif action in {"mine", "incoming", "feedbacks", "tasks", "mytasks", "users", "pending"}:
             self.list_items(action, int(args[0]))
         elif action in {"feedback", "task"}:
             self.show(action, int(args[0]))
         elif action == "notes":
-            self.notes(args[0], int(args[1]), int(args[2]))
+            self.notes(args[0], int(args[1]))
         elif action == "attachments":
             kind, raw_id, raw_page = args
             self.attachment_list(kind, int(raw_id), int(raw_page))
         elif action == "file":
-            self.attachments.deliver(self.s, args[0])
+            key, *context = args
+            self.attachments.deliver(self.s, key, int(context[0]) if context else None)
             self.reply("ارسال پیوست در صف قرار گرفت.")
         elif action == "convert":
             task = self.s.convert(int(args[0]))
@@ -383,19 +668,56 @@ class Bot:
         elif action == "setprior":
             self.s.priority(args[0], int(args[1]), args[2])
             self.show(args[0], int(args[1]))
-        elif action == "assign":
+        elif action in {"assign", "testers"}:
             self.s.check("operate")
             task_id, page = map(int, args)
-            self.s.task(task_id)
-            self.page(self.developers(), page, f"assign:{task_id}", lambda user: user.name, f"assignee:{task_id}")
-        elif action == "assignee":
+            task = self.s.task(task_id)
+            if action == "testers":
+                require(task.status in {"TESTING", "READY_FOR_APPROVAL"})
+            self.page(self.s.assignment_candidates(task), page, f"assign:{task_id}",
+                      lambda user: f"{user.name} · {fa(user.id)}", f"assignee:{task_id}",
+                      back=[[("بازگشت به وظیفه", f"task:{task_id}")]])
+        elif action in {"assignee", "tester"}:
             task_id, user_id = map(int, args)
+            if action == "tester":
+                require(self.s.task(task_id).status in {"TESTING", "READY_FOR_APPROVAL"})
             self.s.assign(task_id, user_id)
             self.show("task", task_id)
+        elif action == "testqueue":
+            category, page = args
+            if category == "mine":
+                self.list_items("mytasks", int(page))
+            else:
+                self.page(self.s.test_queue(category), int(page), f"testqueue:{category}",
+                          lambda task: f"{fa(task.id)} · {task.title}", "task")
         elif action == "reports":
             self.s.check("operate")
-            self.reply("گزارش", [[("خلاصه", "report"), ("پروژه‌ها", "reportprojects:0"),
-                                   ("توسعه‌دهندگان", "reportdevs:0")]] + CANCEL)
+            self.reply("گزارش مدیریتی", [[("خلاصه", "report"), ("وضعیت پروژه‌ها", "reportprojects:0"),
+                                   ("توسعه‌دهندگان", "reportdevs:0")], [("روند ماهانه", "trendstart")],
+                                   [("نیازمند اقدام", "actionsreport"), ("گلوگاه‌ها و موارد راکد", "stale:5:0")]] + CANCEL)
+        elif action == "actionsreport":
+            self.actions_report()
+        elif action == "actionitems":
+            key, page = args
+            self.action_items(key, int(page))
+        elif action == "stale":
+            self.stale_report(*map(int, args))
+        elif action == "trendstart":
+            today = jalali(now())
+            self.monthly_trend(0, today.year, today.month, 0)
+        elif action == "trend":
+            self.monthly_trend(*map(int, args))
+        elif action == "trendmonths":
+            self.trend_months(*map(int, args))
+        elif action == "trendprojects":
+            self.s.check("operate")
+            year, month, page = map(int, args)
+            self.page(select(Project).order_by(Project.name, Project.id), page, f"trendprojects:{year}:{month}",
+                      lambda project: project.name, f"trendproject:{year}:{month}",
+                      back=[[("همهٔ پروژه‌ها", f"trend:0:{year}:{month}:0")], [("گزارش مدیریتی", "reports")]])
+        elif action == "trendproject":
+            year, month, project_id = map(int, args)
+            self.monthly_trend(project_id, year, month, 0)
         elif action in {"reportprojects", "reportdevs"}:
             self.s.check("operate")
             query = select(Project).order_by(Project.id) if action == "reportprojects" else self.developers()
@@ -403,7 +725,15 @@ class Bot:
         elif action == "report":
             self.report()
         elif action == "reportprojectsitem":
-            self.report(project_id=int(args[0]))
+            today = jalali(now())
+            self.project_dashboard(int(args[0]), today.year, today.month)
+        elif action == "prview":
+            self.project_dashboard(*map(int, args))
+        elif action == "pritems":
+            project, year, month, category, page = args
+            self.project_report_items(int(project), int(year), int(month), category, int(page))
+        elif action == "prmonths":
+            self.project_report_months(*map(int, args))
         elif action == "reportdevsitem":
             self.report(developer_id=int(args[0]))
         elif action == "audit":
@@ -446,15 +776,70 @@ class Bot:
     def backlog_menu(self):
         rows = []
         kinds = [("feedback", "فیدبک")]
-        if self.s.permissions & {"operate", "develop"}:
+        if self.s.permissions & {"operate", "develop"} or self.db.scalar(self.s.my_tasks().limit(1)) is not None:
             kinds.append(("task", "وظیفه"))
         for kind, label in kinds:
             rows.extend([[(f"{label} بررسی‌نشده", f"backloglist:{kind}:unread:0")],
-                         [(f"{label} باز", f"backloglist:{kind}:open:0"),
-                          (f"{label} بسته", f"backloglist:{kind}:closed:0")]])
+                         [(f"{label} جاری", f"backloglist:{kind}:open:0"),
+                          (f"{label} بسته‌شده", f"backloglist:{kind}:closed:0")]])
         self.reply("بک‌لاگ من\nفیدبک تازه تا شروع بررسی در «بررسی‌نشده» می‌ماند. "
-                   "وظیفه پس از پذیرش مسئول به «باز» منتقل می‌شود.",
+                   "وظیفه پس از پذیرش مسئول به «جاری» منتقل می‌شود.",
                    rows + [[("منوی اصلی", "menu")]])
+
+    def feedback_label(self, item):
+        return f"{item.ticket_number} · {self.s.user(item.reporter_id).name} · {item.title}"
+
+    def report_item_label(self, kind, item):
+        label = self.feedback_label(item) if kind == "feedback" else item.title
+        return f"{STATUSES[item.status]} · {label}"
+
+    def personal_report_list(self, kind, page, project_id, year, month):
+        require(project_id >= 0)
+        query = self.s.personal_report(kind, project_id=project_id or None, period=backlog_period(year, month))
+        project = self.db.get(Project, project_id) if project_id else None
+        require(not project_id or project is not None, "پروژه یافت نشد.")
+        period_label = (f"{MONTHS[month - 1]} {fa(year)}" if month else f"سال {fa(year)}") if year else "همهٔ تاریخ‌ها"
+        label = "وظایف من" if kind == "task" else "فیدبک‌های من"
+        heading = f"{label}\n{project.name if project else 'همهٔ پروژه‌ها'} · {period_label}"
+        filters = [[("نام پروژه", f"mrprojects:{kind}:{year}:{month}:0"),
+                    ("ماه و سال ثبت", f"mryears:{kind}:{project_id}:0")]]
+        if project_id or year:
+            filters.append([("حذف فیلترها", f"mrlist:{kind}:0:0:0:0")])
+        filters.append([("بازگشت به گزارش من", "myreports")])
+        self.page(query, page, f"mrlist:{kind}:{project_id}:{year}:{month}",
+                  lambda item: self.report_item_label(kind, item),
+                  kind, back=filters, heading=heading)
+
+    def personal_report_years(self, kind, project_id, page):
+        require(0 <= page <= 1000)
+        allowed = self.s.personal_report(kind, project_id=project_id or None).order_by(None).subquery()
+        oldest, latest = self.db.execute(select(func.min(allowed.c.created_at), func.max(allowed.c.created_at))).one()
+        current_year = jalali(now()).year
+        first = jalali(oldest).year if oldest else current_year
+        last = max(current_year, jalali(latest).year) if latest else current_year
+        top = last - 8 * page
+        years = range(top, max(first - 1, top - 8), -1)
+        rows = [[(fa(year), f"mrmonths:{kind}:{project_id}:{year}")] for year in years]
+        navigation = []
+        if page:
+            navigation.append(("سال‌های جدیدتر", f"mryears:{kind}:{project_id}:{page - 1}"))
+        if top - 8 >= first:
+            navigation.append(("سال‌های قدیمی‌تر", f"mryears:{kind}:{project_id}:{page + 1}"))
+        if navigation:
+            rows.append(navigation)
+        rows.append([("همهٔ تاریخ‌ها", f"mrlist:{kind}:{project_id}:0:0:0")])
+        self.reply("سال شمسیِ ثبت را انتخاب کنید.", rows)
+
+    def personal_report_months(self, kind, project_id, year):
+        self.s.personal_report(kind)
+        require(year > 0)
+        backlog_period(year, 0)
+        prefix = f"mrlist:{kind}:{project_id}:{year}"
+        buttons = [(name, f"{prefix}:{month}:0") for month, name in enumerate(MONTHS, 1)]
+        rows = [buttons[index:index + 3] for index in range(0, len(buttons), 3)]
+        rows.extend([[("کل سال", f"{prefix}:0:0")],
+                     [("انتخاب سال", f"mryears:{kind}:{project_id}:0")]])
+        self.reply(f"ماه ثبت در سال {fa(year)} را انتخاب کنید.", rows)
 
     def developers(self):
         from app.models import RoleAssignment
@@ -465,15 +850,15 @@ class Bot:
     def attachment_list(self, kind, item_id, page):
         require(0 <= page <= 1000000)
         if kind == "task":
-            self.s.task(item_id)
-            column = Attachment.task_id
+            item = self.s.task(item_id)
+            suffix = f":{item.id}"
         else:
-            self.s.feedback(item_id)
-            column = Attachment.feedback_id
-        items = self.db.scalars(select(Attachment).where(column == item_id)
+            item = self.s.feedback(item_id)
+            suffix = ""
+        items = self.db.scalars(select(Attachment).where(attachment_scope(item))
                                 .order_by(Attachment.created_at.desc(), Attachment.key)
                                 .offset(8 * page).limit(9)).all()
-        rows = [[(file.original_name[:55], f"file:{file.key}")] for file in items[:8]]
+        rows = [[(file.original_name[:55], f"file:{file.key}{suffix}")] for file in items[:8]]
         if page:
             rows.append([("قبلی", f"attachments:{kind}:{item_id}:{page-1}")])
         if len(items) > 8:
@@ -488,12 +873,11 @@ class Bot:
             if action == "pending":
                 query = query.where(User.status == "PENDING")
             self.page(query, page, action,
-                      lambda user: f"{fa(user.id)} · {user.name} · {USER_STATUSES[user.status]}", "user")
+                      lambda user: f"{fa(user.id)} · {user.name or 'نام ثبت نشده'} · {USER_STATUSES[user.status]}", "user")
         elif action in {"tasks", "mytasks"}:
             query = select(Task)
             if action == "mytasks":
-                self.s.check("develop")
-                query = query.where(Task.assignee_id == self.actor.id)
+                query = self.s.my_tasks()
             else:
                 self.s.check("operate")
             self.page(query.order_by(Task.id.desc()), page, action,
@@ -507,7 +891,7 @@ class Bot:
             if action == "incoming":
                 query = query.where(Feedback.status.in_({"NEW", "UNDER_REVIEW", "NEEDS_INFORMATION"}))
             self.page(query.order_by(Feedback.id.desc()), page, action,
-                      lambda item: f"{item.ticket_number} · {item.title}", "feedback")
+                      self.feedback_label, "feedback")
 
     def item_action(self, action, args):
         if action in {"fs", "ts"}:
@@ -522,10 +906,12 @@ class Bot:
                     self.s.feedback_change(item_id, status)
                     self.show("feedback", item_id)
             else:
-                if status in {"BLOCKED", "CHANGES_REQUESTED"}:
-                    self.s.task(item_id)
+                if status in {"BLOCKED", "CHANGES_REQUESTED", "READY_FOR_APPROVAL"}:
+                    task = self.s.task(item_id)
+                    require(status in self.s.task_transitions(task), "تغییر وضعیت مجاز نیست.")
                     self.step("task_reason", {"id": item_id, "status": status})
-                    self.reply("دلیل یا توضیح را بنویسید.", CANCEL)
+                    self.reply("نظر فنی و نتیجهٔ تست را بنویسید." if status == "READY_FOR_APPROVAL"
+                               else "دلیل یا توضیح را بنویسید.", CANCEL)
                 else:
                     self.s.task_change(item_id, status)
                     self.show("task", item_id)
@@ -567,7 +953,11 @@ class Bot:
         elif state.step == "task_reason" and body:
             self.s.task_change(data["id"], data["status"], body)
             self.reset()
-            self.show("task", data["id"])
+            if data["status"] == "CHANGES_REQUESTED" and "operate" not in self.s.permissions:
+                self.reply("نتیجهٔ «نیازمند اصلاح» ثبت شد و وظیفه به مسئول توسعه برگشت.",
+                           [[("وظایف من", "mytasks:0")]])
+            else:
+                self.show("task", data["id"])
         elif state.step == "comment" and body:
             item = self.s.task(data["id"]) if data["kind"] == "task" else self.s.feedback(data["id"])
             self.s.comment(item, body, data["internal"])
@@ -604,7 +994,7 @@ class Bot:
                     rows.append([(f"حذف نقش {label}", f"useraction:{user_id}:remove:{role}")])
         names = {**{role: label for label, role in ROLES.items()}, "OWNER": "مالک"}
         labels = "، ".join(names[role] for role in sorted(assigned)) or "—"
-        self.reply(f"{fa(user.id)} · {user.name}\nوضعیت: {USER_STATUSES[user.status]}\nنقش‌ها: {labels}", rows + CANCEL)
+        self.reply(f"{fa(user.id)} · {user.name or 'نام ثبت نشده'}\nوضعیت: {USER_STATUSES[user.status]}\nنقش‌ها: {labels}", rows + CANCEL)
 
     def audit_page(self, page):
         self.s.check("operate")

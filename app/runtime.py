@@ -8,8 +8,8 @@ from sqlalchemy.orm import sessionmaker
 from app.attachments import AttachmentService
 from app.bale import BaleError
 from app.bot import Bot
-from app.models import Attachment, Outbox, ReceivedUpdate, RoleAssignment, SystemState, User, now
-from app.services import PRIVILEGED, RuleError, Service, audit, send
+from app.models import Outbox, ReceivedUpdate, SystemState, User, now
+from app.services import AWAITING_NAME, RuleError, Service, send
 
 log = logging.getLogger("bale_bot")
 
@@ -44,18 +44,9 @@ class Runtime:
             actor = db.scalar(select(User).where(User.bale_id == sender.id))
             if not actor:
                 if text in {"/start", "/menu"}:
-                    actor = User(bale_id=sender.id, name=sender.first_name[:120] or "کاربر بله", status="PENDING")
+                    actor = User(bale_id=sender.id, name="", status=AWAITING_NAME)
                     db.add(actor)
                     db.flush()
-                    audit(db, actor, "identity_registered")
-                    operators = db.scalars(
-                        select(User.bale_id).join(RoleAssignment).where(
-                            User.status == "ACTIVE", RoleAssignment.role.in_(PRIVILEGED)
-                        ).distinct()
-                    )
-                    for operator in operators:
-                        send(db, operator, f"درخواست عضویت جدید از {actor.name}.",
-                             [[("بررسی درخواست", f"user:{actor.id}")]])
                 else:
                     return
             if callback and not callback.id.startswith("1"):
@@ -80,6 +71,8 @@ class Runtime:
             try:
                 if item.method == "attachment":
                     self.deliver_attachment(db, item)
+                elif item.method == "comment_history":
+                    self.deliver_comment_history(db, item)
                 else:
                     self.bale.call(item.method, item.payload)
             except (BaleError, OSError) as exc:
@@ -96,23 +89,34 @@ class Runtime:
                 item.sent_at = now()
             return True
 
+    def deliver_comment_history(self, db, item):
+        payload = item.payload
+        actor = db.scalar(select(User).where(User.bale_id == payload["chat_id"]))
+        if not actor:
+            return
+        service = Service(db, actor, db.get(SystemState, 1))
+        try:
+            heading, history = Bot(service, self.attachments).comment_history(payload["kind"], payload["item_id"])
+        except RuleError:
+            return
+        content = f"{heading}\n\n{history}".encode("utf-8-sig")
+        self.bale.call("sendDocument", {"chat_id": str(actor.bale_id), "caption": heading},
+                       files={"document": ("comment-history.txt", content, "text/plain; charset=utf-8")})
+
     def deliver_attachment(self, db, item):
         key = item.payload["key"]
-        attachment = db.get(Attachment, key)
         actor = db.scalar(select(User).where(User.bale_id == item.payload["chat_id"]))
         state = db.get(SystemState, 1)
-        if not attachment or not actor:
+        if not actor:
             return
         service = Service(db, actor, state)
         try:
-            if attachment.task_id:
-                service.task(attachment.task_id)
-            elif attachment.feedback_id:
-                service.feedback(attachment.feedback_id)
-            else:
-                return
+            attachment = self.attachments.accessible(service, key, item.payload.get("task_id"))
         except RuleError:
             return
-        with (self.attachments.root / key).open("rb") as source:
-            self.bale.call("sendDocument", {"chat_id": str(actor.bale_id)},
-                           files={"document": (attachment.original_name, source, "application/octet-stream")})
+        try:
+            with (self.attachments.root / key).open("rb") as source:
+                self.bale.call("sendDocument", {"chat_id": str(actor.bale_id)},
+                               files={"document": (attachment.original_name, source, "application/octet-stream")})
+        except FileNotFoundError:
+            send(db, actor.bale_id, "فایل پیوست در فضای ذخیره‌سازی پیدا نشد.")

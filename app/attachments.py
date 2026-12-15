@@ -1,8 +1,10 @@
 from uuid import uuid4
 
+from sqlalchemy import select
+
 from app.bale import BaleError, FileLimitExceeded
 from app.models import Attachment, Outbox, now
-from app.services import audit, require
+from app.services import attachment_scope, audit, require
 
 
 class AttachmentService:
@@ -38,12 +40,25 @@ class AttachmentService:
             audit(service.db, service.actor, "attachment_added", task_id=task.id, key=key)
         return key
 
-    def deliver(self, service, key):
+    def accessible(self, service, key, task_id=None):
         attachment = service.db.get(Attachment, key)
         require(attachment and (attachment.task_id or attachment.feedback_id), "پیوست یافت نشد.")
-        if attachment.task_id:
+        if task_id is not None:
+            task = service.task(task_id)
+            linked = service.db.scalar(select(Attachment.key).where(
+                Attachment.key == key, attachment_scope(task)
+            ))
+            require(linked == key, "این پیوست به وظیفه مربوط نیست.")
+        elif attachment.task_id:
             service.task(attachment.task_id)
         else:
             service.feedback(attachment.feedback_id)
-        service.db.add(Outbox(method="attachment", payload={"chat_id": service.actor.bale_id, "key": key}))
-        audit(service.db, service.actor, "attachment_requested", key=key)
+        return attachment
+
+    def deliver(self, service, key, task_id=None):
+        self.accessible(service, key, task_id)
+        require((self.root / key).is_file(), "فایل پیوست در فضای ذخیره‌سازی پیدا نشد.")
+        service.db.add(Outbox(method="attachment", payload={
+            "chat_id": service.actor.bale_id, "key": key, "task_id": task_id,
+        }))
+        audit(service.db, service.actor, "attachment_requested", key=key, task_id=task_id)
